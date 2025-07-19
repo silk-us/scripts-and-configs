@@ -1,7 +1,7 @@
 provider "silk" {
-  server = "20.57.43.65"
+  server = "10.10.10.10"
   username = "admin"
-  password = "REDACTED"
+  password = "Password!"
 }
 
 provider "azurerm" {

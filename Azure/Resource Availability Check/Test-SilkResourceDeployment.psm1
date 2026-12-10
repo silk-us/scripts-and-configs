@@ -1426,7 +1426,7 @@ function Test-SilkResourceDeployment
         begin
             {
                 $StartTime     = Get-Date
-                $scriptVersion = '1.3.1'
+                $scriptVersion = '1.3.2'
 
                 Write-Host $("Test-SilkResourceDeployment v{0} — {1}" -f $scriptVersion, $StartTime.ToString("yyyy-MM-dd HH:mm:ss")) -ForegroundColor Cyan
 
@@ -1828,6 +1828,7 @@ function Test-SilkResourceDeployment
                                                 ValidationFindings      = @()
                                                 SkippedZones            = @()
                                                 FindingsAnalysis =     [PSCustomObject]@{
+                                                                            RegionalQuotaIssues = @()
                                                                             NoCapacityIssues    = @()
                                                                             QuotaIssues         = @()
                                                                             SKUSupportIssues    = @()
@@ -2330,6 +2331,19 @@ function Test-SilkResourceDeployment
                                 Write-Host $("`nDeployment Validation Findings:") -ForegroundColor Yellow
 
                                 $findings = $ReportData.Deployment.FindingsAnalysis
+
+                                if ($findings.RegionalQuotaIssues.Count -gt 0)
+                                    {
+                                        $affectedSkus = $findings.RegionalQuotaIssues | Select-Object -ExpandProperty VMSku -Unique | Where-Object { $_ -ne $("") }
+                                        $regionalRow  = $ReportData.QuotaAnalysisData | Where-Object { $_.QuotaType -eq $("Regional vCPUs") } | Select-Object -First 1
+                                        Write-Host $("  ⛔ Regional vCPU Quota: {0} VM(s) refused ({1})" -f $findings.RegionalQuotaIssues.Count, ($affectedSkus -join $(", "))) -ForegroundColor Red
+                                        if ($regionalRow)
+                                            {
+                                                Write-Host $("      This test needs {0} regional vCPUs; {1} of {2} were free" -f $regionalRow.Required, $regionalRow.Available, $regionalRow.Limit) -ForegroundColor Gray
+                                            }
+                                        Write-Host $("      → Azure refused these creates on the subscription's Total Regional vCPU quota: not capacity, and not the SKU family quota") -ForegroundColor DarkGray
+                                        Write-Host $("      → Try: Request a Total Regional vCPU quota increase for this region") -ForegroundColor DarkGray
+                                    }
 
                                 if ($findings.NoCapacityIssues.Count -gt 0)
                                     {
@@ -3294,6 +3308,19 @@ function Test-SilkResourceDeployment
             <div class="info-card">
                 <h4>$("⚠️ Deployment Validation Findings")</h4>
 "@
+
+                                        if ($findings.RegionalQuotaIssues.Count -gt 0)
+                                            {
+                                                $affectedSkus = $findings.RegionalQuotaIssues | Select-Object -ExpandProperty VMSku -Unique | Where-Object { $_ -ne $("") }
+                                                $regionalRow  = $ReportData.QuotaAnalysisData | Where-Object { $_.QuotaType -eq $("Regional vCPUs") } | Select-Object -First 1
+                                                $regionalNeed = if ($regionalRow) { $("This test needs {0} regional vCPUs; {1} of {2} were free. " -f $regionalRow.Required, $regionalRow.Available, $regionalRow.Limit) } else { $("") }
+                                                $validationFindingsHtml += @"
+                <strong>$("⛔ Regional vCPU Quota:")</strong> <span class="status-error">$($findings.RegionalQuotaIssues.Count) $("VM(s) refused")</span><br>
+                <strong>$("Affected SKUs:")</strong> $($affectedSkus -join ", ")<br>
+                <strong>$("Assessment:")</strong> $($regionalNeed)$("Azure refused these creates on the subscription's Total Regional vCPU quota: not capacity, and not the SKU family quota.")<br>
+                <strong>$("Solutions:")</strong> $("Request a Total Regional vCPU quota increase for this region.")<br><br>
+"@
+                                            }
 
                                         if ($findings.NoCapacityIssues.Count -gt 0)
                                             {
@@ -5507,7 +5534,10 @@ function Test-SilkResourceDeployment
                         $totalVCPUQuota = $computeQuotaUsage | Where-Object { $_.Name.LocalizedValue -eq "Total Regional vCPUs" }
                         if($totalVCPUCount -gt ($totalVCPUQuota.Limit - $totalVCPUQuota.CurrentValue))
                             {
-                                $quotaErrorMessage = $("Insufficient vCPU quota available. Required: {0} -> Limit: {1}, Consumed: {2}, Available: {3}" -f $totalVCPUCount, $totalVCPUQuota.Limit, $totalVCPUQuota.CurrentValue, ($totalVCPUQuota.Limit - $totalVCPUQuota.CurrentValue))
+                                # Not trimmed like a family shortfall: which VMs would be left out is not
+                                # the test's to decide. Azure refuses the creates beyond the limit, and each
+                                # refusal is reported as Regional vCPU Quota, never as capacity.
+                                $quotaErrorMessage = $("Total Regional vCPU quota is too small for this test: it needs {0} vCPUs and {3} of {1} are free ({2} in use). Azure will refuse every VM create beyond that; those VMs are reported as Regional vCPU Quota. Request a regional vCPU quota increase to test the full configuration here." -f $totalVCPUCount, $totalVCPUQuota.Limit, $totalVCPUQuota.CurrentValue, ($totalVCPUQuota.Limit - $totalVCPUQuota.CurrentValue))
                                 Write-Warning $quotaErrorMessage
                             } `
                         else
@@ -7171,7 +7201,13 @@ function Test-SilkResourceDeployment
                                                                 $errorMessage = $errorMessage -replace "\s*For more information.*$", ""
                                                             }
 
-                                                        if ($jobErrorString -match "AllocationFailed" -or $jobErrorString -match "allocation.*failed" -or $jobErrorString -match "OverconstrainedAllocationRequest" -or $jobErrorString -match "OverconstrainedZonalAllocationRequest")
+                                                        if ($jobErrorString -match "Total Regional (Cores|vCPUs)")
+                                                            {
+                                                                $failureCategory = $("Regional vCPU Quota")
+                                                                if ([string]::IsNullOrWhiteSpace($errorCode)) { $errorCode = $("OperationNotAllowed") }
+                                                                if ([string]::IsNullOrWhiteSpace($errorMessage)) { $errorMessage = ((($jobErrorString -split "`n") | Where-Object { $_ -match "Total Regional" } | Select-Object -First 1) -as [string]).Trim() }
+                                                            } `
+                                                        elseif ($jobErrorString -match "AllocationFailed" -or $jobErrorString -match "allocation.*failed" -or $jobErrorString -match "OverconstrainedAllocationRequest" -or $jobErrorString -match "OverconstrainedZonalAllocationRequest")
                                                             {
                                                                 $failureCategory = $("Allocation Failed")
                                                                 if ([string]::IsNullOrWhiteSpace($errorCode)) { $errorCode = $("AllocationFailed") }
@@ -7966,6 +8002,10 @@ function Test-SilkResourceDeployment
                                             {
                                                 Write-Verbose -Message $("No SKU Capacity available for VM {0} ({1}): {2}" -f $vmName, $vmSku, $errorMessage)
                                             }
+                                        elseif ($failureCategory -eq "Regional vCPU Quota")
+                                            {
+                                                Write-Warning -Message $("Regional vCPU quota refused VM {0} ({1}): {2}" -f $vmName, $vmSku, $errorMessage)
+                                            } `
                                         elseif ($failureCategory -eq "Quota Exceeded")
                                             {
                                                 Write-Warning -Message $("Quota limitation detected for VM {0} ({1}): {2}" -f $vmName, $vmSku, $errorMessage)
@@ -8934,7 +8974,13 @@ function Test-SilkResourceDeployment
                                                     }
 
                                                 # Categorize the failure type for better reporting
-                                                if ($errorCode -match "AllocationFailed|OverconstrainedAllocationRequest|OverconstrainedZonalAllocationRequest" -or $errorMessage -match "sufficient capacity|allocation failed|overconstrained")
+                                                if ($jobErrorString -match "Total Regional (Cores|vCPUs)")
+                                                    {
+                                                        $failureCategory = "Regional vCPU Quota"
+                                                        if ([string]::IsNullOrWhiteSpace($errorCode)) { $errorCode = "OperationNotAllowed" }
+                                                        if ([string]::IsNullOrWhiteSpace($errorMessage)) { $errorMessage = ((($jobErrorString -split "`n") | Where-Object { $_ -match "Total Regional" } | Select-Object -First 1) -as [string]).Trim() }
+                                                    } `
+                                                elseif ($errorCode -match "AllocationFailed|OverconstrainedAllocationRequest|OverconstrainedZonalAllocationRequest" -or $errorMessage -match "sufficient capacity|allocation failed|overconstrained")
                                                     {
                                                         $failureCategory = "No SKU Capacity Available"
                                                         if ([string]::IsNullOrWhiteSpace($errorMessage))
@@ -9019,6 +9065,10 @@ function Test-SilkResourceDeployment
                                         if ($failureCategory -eq "No SKU Capacity Available")
                                             {
                                                 Write-Verbose -Message $("⚠ No SKU Capacity available for deployment - VM {0} ({1}): {2}" -f $vmName, $vmSku, $errorMessage)
+                                            } `
+                                        elseif ($failureCategory -eq "Regional vCPU Quota")
+                                            {
+                                                Write-Warning -Message $("Regional vCPU quota refused VM {0} ({1}): {2}" -f $vmName, $vmSku, $errorMessage)
                                             } `
                                         elseif ($failureCategory -eq "Quota Exceeded")
                                             {
@@ -9116,7 +9166,12 @@ function Test-SilkResourceDeployment
                                         $azureFailureCategory = "Other"
                                         if ($azureErrorMessage)
                                             {
-                                                if ($azureErrorMessage -match "AllocationFailed|allocation.*failed|OverconstrainedAllocationRequest|OverconstrainedZonalAllocationRequest|capacity")
+                                                if ($azureErrorMessage -match "Total Regional (Cores|vCPUs)")
+                                                    {
+                                                        $azureFailureCategory = "Regional vCPU Quota"
+                                                        $azureErrorCode = "OperationNotAllowed"
+                                                    } `
+                                                elseif ($azureErrorMessage -match "AllocationFailed|allocation.*failed|OverconstrainedAllocationRequest|OverconstrainedZonalAllocationRequest|capacity")
                                                     {
                                                         $azureFailureCategory = "No SKU Capacity Available"
                                                         $azureErrorCode = "AllocationFailed"
@@ -9196,10 +9251,29 @@ function Test-SilkResourceDeployment
                             {
                                 # Query activity log for failed VM creation operations in this resource group
                                 $activityLogStartTime = $StartTime.AddMinutes(-2)
-                                $activityLogs = Get-AzLog -ResourceGroupName $ResourceGroupName -StartTime $activityLogStartTime -WarningAction SilentlyContinue -ErrorAction SilentlyContinue |
-                                    Where-Object {
-                                        $_.Status.Value -eq "Failed" -and
-                                        $_.OperationName.Value -like "*Microsoft.Compute/virtualMachines/write*"
+                                # Azure writes a failed create to the Activity Log minutes after the create
+                                # failed, so one query straight after the deployment finds little or nothing
+                                # (a quota refusal then read as capacity). Poll until every unknown failure
+                                # has its entry or the deadline passes; a failure still without one stays
+                                # Unknown and is reported as unconfirmed.
+                                $unknownVMNames      = @($unknownFindings | ForEach-Object { $_.VMName })
+                                $activityLogDeadline = (Get-Date).AddMinutes(10)
+                                while ($true)
+                                    {
+                                        $activityLogs = @(Get-AzLog -ResourceGroupName $ResourceGroupName -StartTime $activityLogStartTime -WarningAction SilentlyContinue -ErrorAction SilentlyContinue |
+                                            Where-Object {
+                                                $_.Status.Value -eq "Failed" -and
+                                                $_.OperationName.Value -like "*Microsoft.Compute/virtualMachines/write*"
+                                            })
+                                        $loggedVMNames  = @($activityLogs | ForEach-Object { ($_.ResourceId -split '/')[-1] })
+                                        $missingVMNames = @($unknownVMNames | Where-Object { $loggedVMNames -notcontains $_ })
+                                        if ($missingVMNames.Count -eq 0 -or (Get-Date) -ge $activityLogDeadline) { break }
+                                        Write-Verbose -Message $("  Activity Log has {0} of {1} failed VM creates so far; checking again in 30s" -f ($unknownVMNames.Count - $missingVMNames.Count), $unknownVMNames.Count)
+                                        Start-Sleep -Seconds 30   # the interval between two polls
+                                    }
+                                if ($missingVMNames.Count -gt 0)
+                                    {
+                                        Write-Warning -Message $("The Activity Log had no entry within 10 minutes for {0} failed VM(s): {1}. Their failure reason is unconfirmed." -f $missingVMNames.Count, ($missingVMNames -join ", "))
                                     }
 
                                 if ($activityLogs)
@@ -9258,7 +9332,11 @@ function Test-SilkResourceDeployment
 
                                                         # Categorize the error
                                                         $logCategory = "Other"
-                                                        if ($logErrorCode -match "AllocationFailed|OverconstrainedAllocationRequest|OverconstrainedZonalAllocationRequest" -or
+                                                        if ($logErrorMessage -match "Total Regional (Cores|vCPUs)")
+                                                            {
+                                                                $logCategory = "Regional vCPU Quota"
+                                                            } `
+                                                        elseif ($logErrorCode -match "AllocationFailed|OverconstrainedAllocationRequest|OverconstrainedZonalAllocationRequest" -or
                                                             $logErrorMessage -match "AllocationFailed|allocation.*failed|OverconstrainedAllocationRequest|OverconstrainedZonalAllocationRequest|sufficient capacity|over.?constrained")
                                                             {
                                                                 $logCategory = "No SKU Capacity Available"
@@ -9336,7 +9414,7 @@ function Test-SilkResourceDeployment
                                             if ($vmValidationFinding)
                                                 {
                                                     # Job was submitted but VM was never created — allocation failure, NOT "not found"
-                                                    "✗ Allocation Rejected ($($vmValidationFinding.FailureCategory))"
+                                                    if ($vmValidationFinding.FailureCategory -in @("Regional vCPU Quota", "Quota Exceeded")) { "✗ Refused ($($vmValidationFinding.FailureCategory))" } else { "✗ Allocation Rejected ($($vmValidationFinding.FailureCategory))" }
                                                 }
                                             else
                                                 {
@@ -9371,7 +9449,7 @@ function Test-SilkResourceDeployment
                                                                     ExpectedSKU = $cNodeVMSku
                                                                     DeployedSKU = if ($vm) { $vm.HardwareProfile.VmSize } elseif ($vmValidationFinding) { "Not Allocated" } else { "Not Found" }
                                                                     VMStatus = $vmStatus
-                                                                    ProvisioningState = if ($vm) { $vm.ProvisioningState } elseif ($vmValidationFinding) { "Allocation Failed" } else { "Not Found" }
+                                                                    ProvisioningState = if ($vm) { $vm.ProvisioningState } elseif ($vmValidationFinding -and $vmValidationFinding.FailureCategory -in @("Regional vCPU Quota", "Quota Exceeded")) { "Quota Refused" } elseif ($vmValidationFinding) { "Allocation Failed" } else { "Not Found" }
                                                                     NICStatus = if ($nic) { "✓ Created" } else { "✗ Failed" }
                                                                     AvailabilitySet = $avSetStatus
                                                                     ValidationFinding = if ($vmValidationFinding) { $vmValidationFinding.ErrorMessage } else { "" }
@@ -9415,7 +9493,7 @@ function Test-SilkResourceDeployment
                                                     if ($vmValidationFinding)
                                                         {
                                                             # Job was submitted but VM was never created — allocation failure, NOT "not found"
-                                                            "✗ Allocation Rejected ($($vmValidationFinding.FailureCategory))"
+                                                            if ($vmValidationFinding.FailureCategory -in @("Regional vCPU Quota", "Quota Exceeded")) { "✗ Refused ($($vmValidationFinding.FailureCategory))" } else { "✗ Allocation Rejected ($($vmValidationFinding.FailureCategory))" }
                                                         } `
                                                     else
                                                         {
@@ -9450,7 +9528,7 @@ function Test-SilkResourceDeployment
                                                                             ExpectedSKU = $reportMNodeSku
                                                                             DeployedSKU = if ($vm) { $vm.HardwareProfile.VmSize } elseif ($vmValidationFinding) { "Not Allocated" } else { "Not Found" }
                                                                             VMStatus = $vmStatus
-                                                                            ProvisioningState = if ($vm) { $vm.ProvisioningState } elseif ($vmValidationFinding) { "Allocation Failed" } else { "Not Found" }
+                                                                            ProvisioningState = if ($vm) { $vm.ProvisioningState } elseif ($vmValidationFinding -and $vmValidationFinding.FailureCategory -in @("Regional vCPU Quota", "Quota Exceeded")) { "Quota Refused" } elseif ($vmValidationFinding) { "Allocation Failed" } else { "Not Found" }
                                                                             NICStatus = if ($nic) { "✓ Created" } else { "✗ Failed" }
                                                                             AvailabilitySet = $avSetStatus
                                                                             ValidationFinding = if ($vmValidationFinding) { $vmValidationFinding.ErrorMessage } else { "" }
@@ -9478,7 +9556,7 @@ function Test-SilkResourceDeployment
                                 $vmValidationFinding = $deploymentValidationResults | Where-Object { $_.VMName -eq $expectedVMName }
                                 $vmStatus = if (-not $vm)
                                                 {
-                                                    if ($vmValidationFinding) { "✗ Allocation Rejected ($($vmValidationFinding.FailureCategory))" }
+                                                    if ($vmValidationFinding) { if ($vmValidationFinding.FailureCategory -in @("Regional vCPU Quota", "Quota Exceeded")) { "✗ Refused ($($vmValidationFinding.FailureCategory))" } else { "✗ Allocation Rejected ($($vmValidationFinding.FailureCategory))" } }
                                                     else { "✗ Deployment Failed (No Error Captured)" }
                                                 } `
                                             elseif ($vm.ProvisioningState -eq "Succeeded") { "✓ Deployed" } `
@@ -9497,7 +9575,7 @@ function Test-SilkResourceDeployment
                                     ExpectedSKU       = $MNodeSku[0]
                                     DeployedSKU       = if ($vm) { $vm.HardwareProfile.VmSize } elseif ($vmValidationFinding) { "Not Allocated" } else { "Not Found" }
                                     VMStatus          = $vmStatus
-                                    ProvisioningState = if ($vm) { $vm.ProvisioningState } elseif ($vmValidationFinding) { "Allocation Failed" } else { "Not Found" }
+                                    ProvisioningState = if ($vm) { $vm.ProvisioningState } elseif ($vmValidationFinding -and $vmValidationFinding.FailureCategory -in @("Regional vCPU Quota", "Quota Exceeded")) { "Quota Refused" } elseif ($vmValidationFinding) { "Allocation Failed" } else { "Not Found" }
                                     NICStatus         = if ($nic) { "✓ Created" } else { "✗ Failed" }
                                     AvailabilitySet   = $avSetStatus
                                     ValidationFinding = if ($vmValidationFinding) { $vmValidationFinding.ErrorMessage } else { "" }
@@ -9896,6 +9974,13 @@ function Test-SilkResourceDeployment
                                     }
                             }
 
+                        # Azure refuses every create beyond the Total Regional vCPU quota, whatever the
+                        # family quota says. When this run needed more than was free, an unexplained
+                        # failure is that refusal, not capacity.
+                        $regionalVCPUFree    = if ($totalVCPUQuota) { $totalVCPUQuota.Limit - $totalVCPUQuota.CurrentValue } else { $null }
+                        $regionalVCPUNeeded  = $totalvCPUCount * $(if ($isMultiZoneDeploy -and -not $sequentialZoneRun) { [Math]::Max(1, $zonesToDeploy.Count) } else { 1 })
+                        $regionalVCPUShort   = ($null -ne $regionalVCPUFree) -and ($regionalVCPUNeeded -gt $regionalVCPUFree)
+
                         foreach ($finding in $deploymentValidationResults)
                             {
                                 if ($finding.FailureCategory -in @("Unknown", "Other"))
@@ -9908,12 +9993,20 @@ function Test-SilkResourceDeployment
                                         $zoneOk     = $skuAvailableZones.ContainsKey($sku) -and ($isZoneless -or ($skuAvailableZones[$sku] -contains "$vmZone"))
 
                                         $originalCategory = $finding.FailureCategory
-                                        if ($quotaOk -and $zoneOk)
+                                        # Kept: an inferred reason never replaces what Azure did say.
+                                        $errorSeen = if ([string]::IsNullOrWhiteSpace($finding.ErrorMessage)) { $("") } else { $(" Error seen: {0}" -f $finding.ErrorMessage) }
+                                        if ($zoneOk -and $regionalVCPUShort)
+                                            {
+                                                $finding.FailureCategory = "Regional vCPU Quota"
+                                                $finding.ErrorMessage = $("Not created, and no Azure error for it could be read. This run needed {0} regional vCPUs and {1} of {2} were free, so the Total Regional vCPU quota most likely refused it.{3}" -f $regionalVCPUNeeded, $regionalVCPUFree, $totalVCPUQuota.Limit, $errorSeen)
+                                                Write-Verbose -Message $("  Reclassified '{0}' (zone {1}) from {2} → Regional vCPU Quota (regional vCPUs short)" -f $finding.VMName, $vmZone, $originalCategory)
+                                            } `
+                                        elseif ($quotaOk -and $zoneOk)
                                             {
                                                 # SKU is supported in this zone, quota is available, but VM still failed — capacity allocation issue
                                                 $finding.FailureCategory = "No SKU Capacity Available"
                                                 if ([string]::IsNullOrWhiteSpace($finding.ErrorCode)) { $finding.ErrorCode = "AllocationFailed" }
-                                                $finding.ErrorMessage = "Unable to allocate capacity in zone $vmZone — SKU is supported and quota is sufficient, but Azure could not fulfill the allocation request."
+                                                $finding.ErrorMessage = $("Not created, and no Azure error for it could be read. The SKU is offered in zone {0} and its family and regional vCPU quota cover this run, so Azure capacity is the most likely reason.{1}" -f $vmZone, $errorSeen)
                                                 Write-Verbose -Message $("  Reclassified '{0}' (zone {1}) from {2} → No SKU Capacity Available (quota sufficient, SKU zone-supported)" -f $finding.VMName, $vmZone, $originalCategory)
                                             } `
                                         elseif ($quotaOk -and -not $zoneOk)
@@ -9943,9 +10036,10 @@ function Test-SilkResourceDeployment
                                                 # Update the VMStatus display text — use "Not Allocated" when job ran but VM doesn't exist
                                                 if ($reportEntry.VMStatus -like "*Not Allocated*" -or $reportEntry.VMStatus -like "*Deployment Failed*" -or $reportEntry.VMStatus -like "*Allocation Rejected*")
                                                     {
-                                                        $reportEntry.VMStatus = $("✗ Allocation Rejected ({0})" -f $matchingFinding.FailureCategory)
+                                                        $isQuotaRefusal = $matchingFinding.FailureCategory -in @("Regional vCPU Quota", "Quota Exceeded")
+                                                        $reportEntry.VMStatus = if ($isQuotaRefusal) { $("✗ Refused ({0})" -f $matchingFinding.FailureCategory) } else { $("✗ Allocation Rejected ({0})" -f $matchingFinding.FailureCategory) }
                                                         $reportEntry.DeployedSKU = "Not Allocated"
-                                                        $reportEntry.ProvisioningState = "Allocation Failed"
+                                                        $reportEntry.ProvisioningState = if ($isQuotaRefusal) { "Quota Refused" } else { "Allocation Failed" }
                                                     } `
                                                 elseif ($reportEntry.VMStatus -like "*Failed*")
                                                     {
@@ -9959,6 +10053,7 @@ function Test-SilkResourceDeployment
                     }
 
                 $validationFindings = @{
+                    RegionalQuotaIssues = $deploymentValidationResults | Where-Object { $_.FailureCategory -eq "Regional vCPU Quota" }
                     NoCapacityIssues = $deploymentValidationResults | Where-Object { $_.FailureCategory -eq "No SKU Capacity Available" }
                     QuotaIssues = $deploymentValidationResults | Where-Object { $_.FailureCategory -eq "Quota Exceeded" }
                     SKUSupportIssues = $deploymentValidationResults | Where-Object { $_.FailureCategory -eq "SKU Support" }
@@ -10067,6 +10162,7 @@ function Test-SilkResourceDeployment
                 $reportData.Deployment.SkippedZones             = if ($skippedZoneEntries) { $skippedZoneEntries } else { @() }
                 $reportData.Deployment.ValidationFindings       = if ($deploymentValidationResults) { $deploymentValidationResults } else { @() }
                 $reportData.Deployment.FindingsAnalysis         = [PSCustomObject]@{
+                                                                        RegionalQuotaIssues = $validationFindings.RegionalQuotaIssues
                                                                         NoCapacityIssues    = $validationFindings.NoCapacityIssues
                                                                         QuotaIssues         = $validationFindings.QuotaIssues
                                                                         SKUSupportIssues    = $validationFindings.SKUSupportIssues

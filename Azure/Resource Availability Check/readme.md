@@ -65,6 +65,7 @@ Typically this would deploy the test resources into an existing resource group, 
   - Silk Data Pod component summary (CNodes, MNodes, DNodes) showing requested and deployed counts
   - Deployment status for each resource
   - Availability checks for all relevant quotas with detailed analysis showing available vs. required resources
+  - Deployment validation findings by cause. A create Azure refuses on the subscription's Total Regional vCPU quota is reported as Regional vCPU Quota, never as capacity; when the test needs more regional vCPUs than are free it says so before deploying. Failure reasons come from Azure (job error, VM status, then the Activity Log, which is waited for up to 10 minutes); a reason the test had to infer says so.
   - SKU support analysis for region and zone with comprehensive reference table. A zone Azure closes to the subscription (a SKU's Zone restriction, e.g. NotAvailableForSubscription) counts as not supported.
   - SKU family deployment test results (when using `-TestAllSKUFamilies`)
   - Multi-zone availability matrix (when using `-TestAllZones`)

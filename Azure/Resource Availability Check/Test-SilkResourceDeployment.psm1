@@ -1426,7 +1426,7 @@ function Test-SilkResourceDeployment
         begin
             {
                 $StartTime     = Get-Date
-                $scriptVersion = '1.3.2'
+                $scriptVersion = '1.3.3'
 
                 Write-Host $("Test-SilkResourceDeployment v{0} — {1}" -f $scriptVersion, $StartTime.ToString("yyyy-MM-dd HH:mm:ss")) -ForegroundColor Cyan
 
@@ -1827,6 +1827,7 @@ function Test-SilkResourceDeployment
                                                 VMReport                = @()
                                                 ValidationFindings      = @()
                                                 SkippedZones            = @()
+                                                ZoneTestingStopped      = $null
                                                 FindingsAnalysis =     [PSCustomObject]@{
                                                                             RegionalQuotaIssues = @()
                                                                             NoCapacityIssues    = @()
@@ -2402,6 +2403,12 @@ function Test-SilkResourceDeployment
                                 foreach ($skipped in $ReportData.Deployment.SkippedZones)
                                     {
                                         Write-Host $("  Zone {0}: No deployment attempted" -f $skipped.Zone) -ForegroundColor DarkYellow
+                                        if ($skipped.NotTested)
+                                            {
+                                                Write-Host $("    Reason: {0}" -f $skipped.Reason) -ForegroundColor Gray
+                                                Write-Host $("    → This says nothing about the zone. Test it on its own, or re-run once the leftover resources are gone.") -ForegroundColor DarkGray
+                                                continue
+                                            }
                                         Write-Host $("    Unsupported SKU(s): {0}" -f ($skipped.UnsupportedSKUs -join ", ")) -ForegroundColor Gray
                                         Write-Host $("    Reason: {0}" -f $skipped.Reason) -ForegroundColor Gray
                                         Write-Host $("    → This zone cannot host the requested Silk configuration. Select a different SKU set or choose") -ForegroundColor DarkGray
@@ -3412,9 +3419,12 @@ function Test-SilkResourceDeployment
 "@
                                         foreach ($skipped in $ReportData.Deployment.SkippedZones)
                                             {
-                                                $isQuotaGatedEntry  = ($skipped.UnsupportedSKUs.Count -eq 0)
-                                                $skippedSkuList     = if ($isQuotaGatedEntry) { $("") } else { $skipped.UnsupportedSKUs -join ", " }
-                                                $entryReason        = if ($isQuotaGatedEntry) {
+                                                $isQuotaGatedEntry  = ($skipped.UnsupportedSKUs.Count -eq 0) -and -not $skipped.NotTested
+                                                $skippedSkuList     = if ($isQuotaGatedEntry -or $skipped.NotTested) { $("") } else { $skipped.UnsupportedSKUs -join ", " }
+                                                $entryReason        = if ($skipped.NotTested) {
+                                                                          $("{0} This says nothing about the zone: test it on its own, or re-run once the leftover resources are gone." -f $skipped.Reason)
+                                                                      } `
+                                                                      elseif ($isQuotaGatedEntry) {
                                                                           $("Insufficient quota for simultaneous multi-zone testing — run this zone individually to test it.")
                                                                       } `
                                                                       else {
@@ -8067,7 +8077,10 @@ function Test-SilkResourceDeployment
                         # For single-zone (no TestAllZones), this loops once with the user-specified zone.
                         $deploymentValidationResults = @()
                         $zoneLoopIndex = 0
-                        foreach ($deployZone in $zonesToDeploy)
+                        # Set when zone-by-zone testing stops early because a zone's resources
+                        # could not be removed before the next zone: why, for the report and caller.
+                        $zoneTestingStopped = $null
+                        foreach ($deployZone in @($zonesToDeploy))
                             {
                                 $zoneLoopIndex++
                                 $zonePrefix = if ($isMultiZoneDeploy) { $("-z{0}" -f $deployZone) } else { $("") }
@@ -8686,13 +8699,26 @@ function Test-SilkResourceDeployment
                                             -Activity $("Sequential Zone Cleanup") `
                                             -Id 8
 
-                                        $zoneVMsToRemove = Get-AzVM -ResourceGroupName $ResourceGroupName | Where-Object { $_.Name -match $ResourceNamePrefix }
-                                        if ($zoneVMsToRemove)
+                                        # A VM left in a failed state often survives its first delete, and the
+                                        # delete job reports nothing; removing the availability set then throws,
+                                        # which used to end the zone loop with the remaining zones unreported.
+                                        # So: delete, then check what is still there, and delete that again,
+                                        # until none is left or the deadline passes.
+                                        $interZoneProblem = $null
+                                        $vmRemovalDeadline = (Get-Date).AddMinutes(15)
+                                        while ($true)
                                             {
-                                                $zoneVMsToRemove | ForEach-Object { Remove-AzVM -ResourceGroupName $ResourceGroupName -Name $_.Name -Force:$true -AsJob | Out-Null }
-                                                Get-Job | Wait-Job | Out-Null
-                                                Get-Job | Remove-Job -Force | Out-Null
-                                                Write-Verbose -Message $("Zone {0}: {1} VM(s) removed." -f $deployZone, $zoneVMsToRemove.Count)
+                                                $zoneVMsToRemove = @(Get-AzVM -ResourceGroupName $ResourceGroupName | Where-Object { $_.Name -match $ResourceNamePrefix })
+                                                if ($zoneVMsToRemove.Count -eq 0) { break }
+                                                if ((Get-Date) -ge $vmRemovalDeadline)
+                                                    {
+                                                        $interZoneProblem = $("zone {0} VM(s) could not be removed within 15 minutes: {1}" -f $deployZone, (($zoneVMsToRemove | ForEach-Object { $_.Name }) -join ", "))
+                                                        break
+                                                    }
+                                                $zoneVMsToRemove | ForEach-Object { Remove-AzVM -ResourceGroupName $ResourceGroupName -Name $_.Name -Force:$true -AsJob -ErrorAction SilentlyContinue | Out-Null }
+                                                Get-Job | Wait-Job -Timeout 600 | Out-Null
+                                                Get-Job | Remove-Job -Force -ErrorAction SilentlyContinue | Out-Null
+                                                Write-Verbose -Message $("Zone {0}: delete requested for {1} VM(s); checking they are gone." -f $deployZone, $zoneVMsToRemove.Count)
                                             }
 
                                         # Remove NICs
@@ -8703,13 +8729,20 @@ function Test-SilkResourceDeployment
                                             -Activity $("Sequential Zone Cleanup") `
                                             -Id 8
 
-                                        $zoneNICsToRemove = Get-AzNetworkInterface -ResourceGroupName $ResourceGroupName | Where-Object { $_.Name -match $ResourceNamePrefix }
-                                        if ($zoneNICsToRemove)
+                                        $nicRemovalDeadline = (Get-Date).AddMinutes(10)
+                                        while (-not $interZoneProblem)
                                             {
-                                                $zoneNICsToRemove | ForEach-Object { Remove-AzNetworkInterface -ResourceGroupName $ResourceGroupName -Name $_.Name -Force:$true -AsJob | Out-Null }
-                                                Get-Job | Wait-Job | Out-Null
-                                                Get-Job | Remove-Job -Force | Out-Null
-                                                Write-Verbose -Message $("Zone {0}: {1} NIC(s) removed." -f $deployZone, $zoneNICsToRemove.Count)
+                                                $zoneNICsToRemove = @(Get-AzNetworkInterface -ResourceGroupName $ResourceGroupName | Where-Object { $_.Name -match $ResourceNamePrefix })
+                                                if ($zoneNICsToRemove.Count -eq 0) { break }
+                                                if ((Get-Date) -ge $nicRemovalDeadline)
+                                                    {
+                                                        $interZoneProblem = $("zone {0} network interface(s) could not be removed within 10 minutes: {1}" -f $deployZone, (($zoneNICsToRemove | ForEach-Object { $_.Name }) -join ", "))
+                                                        break
+                                                    }
+                                                $zoneNICsToRemove | ForEach-Object { Remove-AzNetworkInterface -ResourceGroupName $ResourceGroupName -Name $_.Name -Force:$true -AsJob -ErrorAction SilentlyContinue | Out-Null }
+                                                Get-Job | Wait-Job -Timeout 600 | Out-Null
+                                                Get-Job | Remove-Job -Force -ErrorAction SilentlyContinue | Out-Null
+                                                Write-Verbose -Message $("Zone {0}: delete requested for {1} NIC(s); checking they are gone." -f $deployZone, $zoneNICsToRemove.Count)
                                             }
 
                                         # Remove AvSets and PPGs (synchronous — VMs must be gone first)
@@ -8720,17 +8753,50 @@ function Test-SilkResourceDeployment
                                             -Activity $("Sequential Zone Cleanup") `
                                             -Id 8
 
-                                        Get-AzAvailabilitySet -ResourceGroupName $ResourceGroupName -ErrorAction SilentlyContinue |
-                                            Where-Object { $_.Name -match $ResourceNamePrefix } |
-                                            ForEach-Object { $_ | Remove-AzAvailabilitySet -Force:$true | Out-Null }
-                                        Write-Verbose -Message $("Zone {0}: availability sets removed." -f $deployZone)
+                                        if (-not $interZoneProblem)
+                                            {
+                                                try
+                                                    {
+                                                        Get-AzAvailabilitySet -ResourceGroupName $ResourceGroupName -ErrorAction SilentlyContinue |
+                                                            Where-Object { $_.Name -match $ResourceNamePrefix } |
+                                                            ForEach-Object { $_ | Remove-AzAvailabilitySet -Force:$true -ErrorAction Stop | Out-Null }
+                                                        Write-Verbose -Message $("Zone {0}: availability sets removed." -f $deployZone)
 
-                                        Get-AzProximityPlacementGroup -ResourceGroupName $ResourceGroupName -ErrorAction SilentlyContinue |
-                                            Where-Object { $_.Name -match $ResourceNamePrefix } |
-                                            ForEach-Object { $_ | Remove-AzProximityPlacementGroup -Force:$true | Out-Null }
-                                        Write-Verbose -Message $("Zone {0}: proximity placement groups removed." -f $deployZone)
+                                                        Get-AzProximityPlacementGroup -ResourceGroupName $ResourceGroupName -ErrorAction SilentlyContinue |
+                                                            Where-Object { $_.Name -match $ResourceNamePrefix } |
+                                                            ForEach-Object { $_ | Remove-AzProximityPlacementGroup -Force:$true -ErrorAction Stop | Out-Null }
+                                                        Write-Verbose -Message $("Zone {0}: proximity placement groups removed." -f $deployZone)
+                                                    }
+                                                catch
+                                                    {
+                                                        $interZoneProblem = $("zone {0} availability sets or proximity placement groups could not be removed: {1}" -f $deployZone, $_.Exception.Message)
+                                                    }
+                                            }
 
                                         Write-Progress -Activity $("Sequential Zone Cleanup") -Id 8 -Completed
+
+                                        if ($interZoneProblem)
+                                            {
+                                                # The next zone would deploy beside the last one's leftovers, or not
+                                                # at all: stop here. The zones not reached are reported as not
+                                                # tested - not as failed VMs - and the caller is told testing stopped.
+                                                $untestedZones = @($zonesToDeploy | Select-Object -Skip $zoneLoopIndex)
+                                                $zoneTestingStopped = $("Zone-by-zone testing stopped after zone {0}: {1}. Zone(s) {2} were not tested." -f $deployZone, $interZoneProblem, ($untestedZones -join ", "))
+                                                Write-Warning -Message $zoneTestingStopped
+                                                foreach ($untestedZone in $untestedZones)
+                                                    {
+                                                        $skippedZoneEntries += [PSCustomObject]@{
+                                                            Zone            = $untestedZone
+                                                            UnsupportedSKUs = @()
+                                                            NotTested       = $true
+                                                            Reason          = $("Not tested: zone-by-zone testing stopped after zone {0}, because {1}." -f $deployZone, $interZoneProblem)
+                                                            Command         = $("")
+                                                        }
+                                                    }
+                                                $zonesToDeploy = @($zonesToDeploy | Select-Object -First $zoneLoopIndex)
+                                                Write-Progress -Activity $("VM Deployment") -Id 3 -Completed
+                                                break
+                                            }
                                         Write-Verbose -Message $("Inter-zone cleanup complete. Proceeding to zone {0}." -f $nextZone)
                                     }
                                 else
@@ -9600,14 +9666,18 @@ function Test-SilkResourceDeployment
                                 $skippedZone            = $skippedEntry.Zone
                                 $skippedReason          = $skippedEntry.Reason
                                 $skippedZonePrefix      = $("-z{0}" -f $skippedZone)
-                                $isQuotaGated           = ($skippedEntry.UnsupportedSKUs.Count -eq 0)
-                                $notAttemptedStatus     = if ($isQuotaGated) {
+                                $isNotTested            = [bool]$skippedEntry.NotTested
+                                $isQuotaGated           = ($skippedEntry.UnsupportedSKUs.Count -eq 0) -and -not $isNotTested
+                                $notAttemptedStatus     = if ($isNotTested) {
+                                                              $("⚠ Not Attempted — {0}" -f $skippedEntry.Reason)
+                                                          } `
+                                                          elseif ($isQuotaGated) {
                                                               $("⚠ Not Attempted — Zone deferred: insufficient quota for simultaneous multi-zone testing")
                                                           } `
                                                           else {
                                                               $("⚠ Not Attempted — {0} not available in Zone {1}" -f ($skippedEntry.UnsupportedSKUs -join $(", ")), $skippedZone)
                                                           }
-                                $skippedFailureCategory = if ($isQuotaGated) { $("Quota Gated") } else { $("SKU Not In Zone") }
+                                $skippedFailureCategory = if ($isNotTested) { $("Zone Not Tested") } elseif ($isQuotaGated) { $("Quota Gated") } else { $("SKU Not In Zone") }
 
                                 # Phantom CNode rows
                                 if ($adjustedCNodeCount -gt 0 -and $cNodeVMSku)
@@ -10160,6 +10230,8 @@ function Test-SilkResourceDeployment
                 $reportData.Deployment.TotalFailedVMs           = $failedVMs
                 $reportData.Deployment.VMReport                 = $deploymentReport
                 $reportData.Deployment.SkippedZones             = if ($skippedZoneEntries) { $skippedZoneEntries } else { @() }
+                # Why zone-by-zone testing stopped before every zone was tested; $null when it did not.
+                $reportData.Deployment.ZoneTestingStopped       = $zoneTestingStopped
                 $reportData.Deployment.ValidationFindings       = if ($deploymentValidationResults) { $deploymentValidationResults } else { @() }
                 $reportData.Deployment.FindingsAnalysis         = [PSCustomObject]@{
                                                                         RegionalQuotaIssues = $validationFindings.RegionalQuotaIssues

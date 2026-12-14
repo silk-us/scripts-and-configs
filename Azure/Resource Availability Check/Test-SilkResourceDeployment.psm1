@@ -1426,7 +1426,7 @@ function Test-SilkResourceDeployment
         begin
             {
                 $StartTime     = Get-Date
-                $scriptVersion = '1.3.3'
+                $scriptVersion = '1.3.4'
 
                 Write-Host $("Test-SilkResourceDeployment v{0} — {1}" -f $scriptVersion, $StartTime.ToString("yyyy-MM-dd HH:mm:ss")) -ForegroundColor Cyan
 
@@ -9977,13 +9977,18 @@ function Test-SilkResourceDeployment
                                     $_.vCPU * $adjDNodes
                                 } | Measure-Object -Sum).Sum
                             }
+                        # One SDP per zone: zones deployed at once all hold their vCPUs together,
+                        # as the Virtual Machines row above already counts. Zones run one at a
+                        # time need one zone's worth.
+                        $regionalZonesAtOnce = if ($isMultiZoneDeploy -and -not $sequentialZoneRun) { [Math]::Max(1, @($zonesToDeploy).Count) } else { 1 }
+                        $regionalVCPURequired = $totalvCPUCount * $regionalZonesAtOnce
                         $availableVCPUQuota = $totalVCPUQuota.Limit - $totalVCPUQuota.CurrentValue
-                        $vcpuQuotaStatus = if ($availableVCPUQuota -ge $totalvCPUCount) { "✓ Sufficient" } else { "✗ Insufficient" }
-                        $vcpuQuotaStatusLevel = if ($availableVCPUQuota -ge $totalvCPUCount) { "Success" } else { "Error" }
+                        $vcpuQuotaStatus = if ($availableVCPUQuota -ge $regionalVCPURequired) { "✓ Sufficient" } else { "✗ Insufficient" }
+                        $vcpuQuotaStatusLevel = if ($availableVCPUQuota -ge $regionalVCPURequired) { "Success" } else { "Error" }
 
                         $quotaAnalysisData += [PSCustomObject]@{
                             QuotaType = "Regional vCPUs"
-                            Required = $totalvCPUCount
+                            Required = $regionalVCPURequired
                             Available = $availableVCPUQuota
                             Limit = $totalVCPUQuota.Limit
                             Status = $vcpuQuotaStatus
@@ -10065,6 +10070,9 @@ function Test-SilkResourceDeployment
                                         $originalCategory = $finding.FailureCategory
                                         # Kept: an inferred reason never replaces what Azure did say.
                                         $errorSeen = if ([string]::IsNullOrWhiteSpace($finding.ErrorMessage)) { $("") } else { $(" Error seen: {0}" -f $finding.ErrorMessage) }
+                                        # A VM Azure created but could not provision is not the same story as one
+                                        # it never created: say which.
+                                        $vmWasCreated = [bool]($deployedVMs | Where-Object { $_.Name -eq $finding.VMName } | Select-Object -First 1)
                                         if ($zoneOk -and $regionalVCPUShort)
                                             {
                                                 $finding.FailureCategory = "Regional vCPU Quota"
@@ -10076,7 +10084,11 @@ function Test-SilkResourceDeployment
                                                 # SKU is supported in this zone, quota is available, but VM still failed — capacity allocation issue
                                                 $finding.FailureCategory = "No SKU Capacity Available"
                                                 if ([string]::IsNullOrWhiteSpace($finding.ErrorCode)) { $finding.ErrorCode = "AllocationFailed" }
-                                                $finding.ErrorMessage = $("Not created, and no Azure error for it could be read. The SKU is offered in zone {0} and its family and regional vCPU quota cover this run, so Azure capacity is the most likely reason.{1}" -f $vmZone, $errorSeen)
+                                                $finding.ErrorMessage = if ($vmWasCreated) {
+                                                        $("Created, but Azure could not provision it and gave no reason the test could read. The SKU is offered in zone {0} and its family and regional vCPU quota cover this run, so Azure most likely did not have capacity for this SKU in the zone.{1}" -f $vmZone, $errorSeen)
+                                                    } else {
+                                                        $("Not created, and no Azure error for it could be read. The SKU is offered in zone {0} and its family and regional vCPU quota cover this run, so Azure most likely did not have capacity for this SKU in the zone.{1}" -f $vmZone, $errorSeen)
+                                                    }
                                                 Write-Verbose -Message $("  Reclassified '{0}' (zone {1}) from {2} → No SKU Capacity Available (quota sufficient, SKU zone-supported)" -f $finding.VMName, $vmZone, $originalCategory)
                                             } `
                                         elseif ($quotaOk -and -not $zoneOk)
